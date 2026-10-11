@@ -74,18 +74,26 @@ export function createLibraryInboxService({batches,workspace,stateDirectory=path
    const library=await workspace.checked(input.id),saved=await record(input.id),groups=await sync(saved),chosen=select(saved,input.itemIds);
    if(chosen.some(item=>!item.available||item.ingestStatus==='uncertain'))batchFail('INVALID_SELECTION','来源不可用或关联不明确');
    if(batches.getClassificationRules){const latest=await batches.getClassificationRules(library),stale=chosen.filter(item=>item.batchId&&item.status!=='archived'&&((item.classification?.rulesHash&&item.classification.rulesHash!==latest.rulesHash)||(item.classification?.status!=='confirmed'&&item.classification?.effectiveRulesHash&&item.classification.effectiveRulesHash!==latest.effectiveRulesHash)));for(const batchId of new Set(stale.map(item=>item.batchId))){const batch=await snapshot(batchId);await batches.refreshReview({batchId,revision:batch.revision});}if(stale.length)await sync(saved);}
-   const pending=chosen.filter(item=>!item.batchId);
+   const work=chosen.filter(item=>!item.batchId||['pending','paused','failed','waiting','needs-classification'].includes(item.status));
    let appendedCount=0;
-   if(pending.length){
-    const running=[...groups.values()].find(batch=>['running','pausing'].includes(batch.analysisJob.status));
-    const batch=running?await batches.appendSources({batchId:running.batchId,includeIdentities:pending.map(item=>item.identity)}):await batches.create({...library,mode:'inbox',includeIdentities:pending.map(item=>item.identity)});
-    if(running)appendedCount=pending.length;
+   if(work.length){
+    const active=[...groups.values()].find(batch=>['running','pausing'].includes(batch.analysisJob.status));
+    let batch=active??groups.get(work.find(item=>item.batchId)?.batchId);
+    const unbound=work.filter(item=>!item.batchId);
+    if(!batch)batch=await batches.create({...library,mode:'inbox',includeIdentities:unbound.map(item=>item.identity)});
+    const attaching=work.filter(item=>item.batchId!==batch.batchId);
+    if(active)appendedCount=work.filter(item=>item.batchId!==batch.batchId||Array.isArray(active.analysisJob.sourceIds)&&!active.analysisJob.sourceIds.includes(item.sourceId)).length;
+    const attached=attaching.length?await batches.appendSources({batchId:batch.batchId,includeIdentities:attaching.map(item=>item.identity),reuseSources:attaching.filter(item=>item.batchId).map(item=>({identity:item.identity,batchId:item.batchId,sourceId:item.sourceId}))}):null;
     const full=await snapshot(batch.batchId);
-    for(const item of pending){const source=full.sources.find(source=>source.identity===item.identity);item.batchId=batch.batchId;item.sourceId=source.sourceId;item.status='waiting';}
-    Object.assign(saved,await save(saved));await batches.startAnalysis({batchId:batch.batchId,sourceIds:pending.map(item=>item.sourceId)});
+    for(const item of work){
+     const bound=item.batchId===batch.batchId?item.sourceId:attached?.sourceBindings.find(source=>source.currentPath===item.currentPath&&source.hash===item.hash&&source.fileIdentity===item.fileIdentity)?.sourceId;
+     const source=full.sources.find(source=>bound?source.sourceId===bound:source.currentPath===item.currentPath&&source.hash===item.hash);
+     if(!source||attached&&item.batchId!==batch.batchId&&!bound)batchFail('STALE_SOURCE','所选来源已变化，请刷新后重新选择');
+     if(item.batchId&&item.batchId!==batch.batchId)item.history.push({hash:item.hash,identity:item.identity,batchId:item.batchId,sourceId:item.sourceId});
+     item.batchId=batch.batchId;item.sourceId=source.sourceId;if(!item.analysis)item.status='waiting';
+    }
+    Object.assign(saved,await save(saved));await batches.startAnalysis({batchId:batch.batchId,sourceIds:work.map(item=>item.sourceId)});
    }
-   const resuming=chosen.filter(item=>item.batchId&&['pending','paused','failed','waiting','needs-classification'].includes(item.status));
-   for(const batchId of new Set(resuming.map(item=>item.batchId)))await batches.startAnalysis({batchId,sourceIds:resuming.filter(item=>item.batchId===batchId).map(item=>item.sourceId)});
    await sync(saved);return {...view(await save(saved)),appendedCount};
   }),
   review:input=>serial(input.id,async()=>{

@@ -21,6 +21,7 @@ test('分析中刷新追加明确显示新增数量，已有编辑焦点草稿�
  const additional=choose('新增.md');additional.checked=true;await additional.dispatchEvent({type:'change'});const append=tasks.querySelectorAll('button').find(button=>button.textContent==='追加所选文件');assert.ok(append);assert.equal(append.disabled,false);
  await append.click();assert.deepEqual(startInput.itemIds,['ready','new']);assert.match(tasks.textContent,/已追加 1 份文件/);assert.equal(document.activeElement,name);assert.equal(name.selectionStart,4);assert.equal(name.disabled,false);assert.equal(existing.checked,true);assert.equal(additional.checked,true);assert.match(tasks.textContent,/手工草稿|已完成/);
  await home.load();assert.equal(name.value,'手工草稿.md');assert.match(tasks.textContent,/已追加 1 份文件/);
+ const writers=tasks.querySelector('#inbox-writers-paused');writers.checked=true;await writers.dispatchEvent({type:'change'});writers.focus();await home.load();assert.ok(tasks.querySelector('#inbox-writers-paused')===writers,'进度更新必须保留外部写入确认控件');assert.equal(document.activeElement,writers);assert.equal(writers.checked,true);
 });
 
 test('后台刷新独立更新另一材料进度，保留当前输入节点、焦点、光标与勾选',async t=>{

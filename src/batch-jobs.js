@@ -26,14 +26,14 @@ export function assertAnalysisReviewAccess(batch,sourceIds){
  if(!owner)return;
  if(batch.mode!=='inbox'||sourceIds.some(id=>{const source=batch.sources.find(item=>item.sourceId===id);return !source||source.progress?.status==='running'||!source.analysis||!source.classification;}))batchFail('BATCH_BUSY','只允许保存已完成材料的审核');
 }
-export function createBatchJobs({store,view,step,classify,processSource,proposeTree,checkIdle,prepare,transaction}){
+export function createBatchJobs({store,view,step,classify,processSource,proposeTree,checkIdle,prepare,prepareAppend,transaction}){
  async function save(job,status,error){
   return transaction(job.batchId,record=>{record.flow.analysisJob={status,sourceIds:job.sourceIds??null,...(error?{error:{code:error.code??'ANALYSIS_FAILED',message:error.message,attempts:error.attempts,scope:error.shared?'model':'article'}}:{})};return record;});
  }
  async function run(job){
   try{
-   let finalStatus='complete',failure;
-   const running=new Map(),attempted=new Set();
+   let finalStatus='complete';
+   const running=new Map(),attempted=new Set(),failures=new Map();
    await prepare(job);
    while(job.status!=='pausing'||running.size){
     const batch=await store.get(job.batchId);
@@ -46,12 +46,12 @@ export function createBatchJobs({store,view,step,classify,processSource,proposeT
       if(running.has(source.sourceId)||attempted.has(version)||(job.sourceIds&&!job.sourceIds.includes(source.sourceId)))continue;
       if(!(['pending','analysis-failed','needs-analysis'].includes(source.status)||(source.status==='blocked'&&!source.analysis)||(['analyzed','named','classification-failed'].includes(source.status)&&source.analysis&&!source.analysis.uncertain)))continue;
       attempted.add(version);
-      const pending=processSource(job,source.sourceId,!!source.analysis&&!['pending','needs-analysis','analysis-failed'].includes(source.status)).catch(error=>{if(error.code!=='ANALYSIS_PAUSED')failure??=error;}).finally(()=>{running.delete(source.sourceId);job.wake?.();});
+      const pending=processSource(job,source.sourceId,!!source.analysis&&!['pending','needs-analysis','analysis-failed'].includes(source.status)).then(()=>failures.delete(source.sourceId),error=>{if(error.code!=='ANALYSIS_PAUSED')failures.set(source.sourceId,error);}).finally(()=>{running.delete(source.sourceId);job.wake?.();});
       running.set(source.sourceId,pending);
      }
      if(running.size){await signal;continue;}
-     finalStatus=failure?'failed':before.analysisProgress.remaining||before.classificationProgress.remaining?'partial':'complete';
-     if(failure)job.error=failure;
+     job.error=[...failures].find(([id])=>(!job.sourceIds||job.sourceIds.includes(id))&&batch.sources.find(source=>source.sourceId===id)?.status.endsWith('failed'))?.[1];
+     finalStatus=job.error?'failed':before.analysisProgress.remaining||before.classificationProgress.remaining?'partial':'complete';
      break;
     }
     if(!analyzing&&!(batch.mode==='inbox'&&before.classificationProgress.remaining)){
@@ -75,6 +75,7 @@ export function createBatchJobs({store,view,step,classify,processSource,proposeT
   if(live){
    if(live.closing){await live.done;return startAnalysis(input);}
    if(live.status==='pausing')batchFail('BATCH_BUSY','当前知识库正在安全暂停，请等待后手动继续');
+   await prepareAppend?.(live,input.sourceIds);
    if(input.sourceIds&&live.sourceIds)live.sourceIds=[...new Set([...live.sourceIds,...input.sourceIds])];
    else if(!input.sourceIds)live.sourceIds=null;
    batch=await save(live,'running');live.wake?.();return view(batch);
@@ -95,6 +96,7 @@ export function createBatchJobs({store,view,step,classify,processSource,proposeT
  }
  async function continueAnalysis(input){
   const batch=await store.get(input.batchId),sourceIds=input.sourceIds===undefined?batch.flow.analysisJob?.sourceIds:input.sourceIds;
+  if(input.sourceIds===undefined&&Array.isArray(sourceIds)&&!sourceIds.length)return view(batch);
   return startAnalysis({...input,...(sourceIds?{sourceIds}:{})});
  }
  return {startAnalysis,continueAnalysis,pauseAnalysis};

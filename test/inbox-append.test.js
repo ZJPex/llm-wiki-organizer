@@ -29,6 +29,23 @@ async function fixture(t,generate){
 }
 const body=name=>`[${name}] 正文说明缓存一致性、数据可靠性与失败恢复的实际用途，给出完整可核验的证据。`;
 
+test('旧暂停记录所选材料加入当前协调器并复用正文，历史保留且不争抢第二个库执行权',async t=>{
+ let releaseA,releaseB;const gates={a:new Promise(resolve=>releaseA=resolve),b:new Promise(resolve=>releaseB=resolve)},held=new Set();const f=await fixture(t,async request=>{const key=request.identity==='旧材料.md'?'a':request.identity==='新长文.md'?'b':null;if(key&&request.stage==='segment'&&!held.has(key)){held.add(key);await gates[key];}return answer(request);});
+ try{
+  await writeFile(path.join(f.sourceRoot,'旧材料.md'),body('旧材料'));const old=(await f.call('inbox/scan',{id:f.id})).items[0];await f.call('inbox/start',{id:f.id,itemIds:[old.itemId]});await waitFor(()=>Promise.resolve(held.has('a')),Boolean);const oldBatch=(await f.call('batches/list',{limit:50})).records[0];await f.call('batches/pauseAnalysis',{batchId:oldBatch.batchId});releaseA();await waitFor(f.read,value=>!value.analysisActive);
+  await writeFile(path.join(f.sourceRoot,'新长文.md'),body('新长文'));const scanned=await f.call('inbox/scan',{id:f.id}),next=scanned.items.find(item=>item.identity==='新长文.md');await f.call('inbox/start',{id:f.id,itemIds:[next.itemId]});await waitFor(()=>Promise.resolve(held.has('b')),Boolean);
+  assert.equal((await f.call('inbox/start',{id:f.id,itemIds:[old.itemId]})).appendedCount,1);const ready=await waitFor(f.read,value=>value.items.find(item=>item.itemId===old.itemId)?.status==='reviewable');assert.equal(ready.analysisActive,true);assert.ok(ready.items.find(item=>item.itemId===old.itemId).history.some(value=>value.batchId===oldBatch.batchId));assert.equal(f.calls.filter(call=>call.identity==='旧材料.md'&&call.stage==='segment').length,1);releaseB();await waitFor(f.read,value=>!value.analysisActive);const batches=await f.call('batches/list',{limit:50});assert.equal(batches.records.length,2);assert.equal((await f.call('batches/get',{batchId:oldBatch.batchId})).analysisJob.status,'paused');
+ }finally{releaseA();releaseB();await waitFor(f.read,value=>!value.analysisActive).catch(()=>{});}
+});
+
+test('活跃队列中局部失败可明确重试，成功后不保留整库失败终态且其他长文继续',async t=>{
+ let release,held=false,fail=true;const gate=new Promise(resolve=>release=resolve),f=await fixture(t,async request=>{if(request.identity==='长文.md'&&request.stage==='segment'){held=true;await gate;}if(request.identity==='失败.md'&&request.stage==='segment'&&fail){fail=false;throw Object.assign(new Error('局部格式错误'),{code:'MODEL_RESPONSE_INVALID'});}return answer(request);});
+ try{
+  for(const name of ['失败','长文'])await writeFile(path.join(f.sourceRoot,name+'.md'),body(name));const initial=await f.call('inbox/scan',{id:f.id});await f.call('inbox/start',{id:f.id,itemIds:initial.items.map(item=>item.itemId)});await waitFor(()=>Promise.resolve(held),Boolean);const failed=(await waitFor(f.read,value=>value.items.some(item=>item.status==='failed'))).items.find(item=>item.status==='failed');
+  await f.call('inbox/start',{id:f.id,itemIds:[failed.itemId]});const ready=await waitFor(f.read,value=>value.items.find(item=>item.itemId===failed.itemId)?.status==='reviewable');assert.equal(ready.analysisActive,true);release();await waitFor(f.read,value=>!value.analysisActive);const batch=(await f.call('batches/list',{limit:50})).records[0];assert.equal(batch.analysisJob.status,'complete');assert.equal(f.calls.filter(call=>call.identity==='失败.md'&&call.stage==='segment').length,2);
+ }finally{release();await waitFor(f.read,value=>!value.analysisActive).catch(()=>{});}
+});
+
 test('最后一篇回写与重复追加相遇时队列不丢失，终态公开后审核无额外版本竞争',async t=>{
  let release,held=false;const gate=new Promise(resolve=>release=resolve),f=await fixture(t,async request=>{if(request.stage==='category-choice'&&!held){held=true;await gate;}return answer(request);});
  try{
