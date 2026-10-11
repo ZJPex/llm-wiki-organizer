@@ -19,7 +19,7 @@ export function createLibraryInboxService({batches,workspace,stateDirectory=path
    if(!groups.has(item.batchId))groups.set(item.batchId,await snapshot(item.batchId));
    const batch=groups.get(item.batchId),source=batch.sources.find(value=>value.sourceId===item.sourceId);if(!source)continue;
    item.analysis=source.analysis;item.suggestion=source.confirmedName??source.suggestion??source.analysis?.suggestion;item.classification=source.classification;item.targetPath=source.targetPath??source.classification?.finalPath;item.manuallyEdited=source.manuallyEdited;item.error=source.classificationError??source.skipReason;
-   item.tags=source.tags??source.classification?.tags??[];item.kind=source.kind;item.confirmedName=source.confirmedName;item.reviewVersion=source.reviewVersion??0;item.reviewBasis=source.reviewBasis;
+   item.tags=source.tags??source.classification?.tags??[];item.kind=source.kind;item.confirmedName=source.confirmedName;item.reviewVersion=source.reviewVersion??0;item.reviewBasis=source.classification?source.reviewBasis:undefined;
    if(source.status==='needs-information'&&!item.classification)item.classification={category:null,decision:'insufficient-evidence',tags:[],reason:source.skipReason??'正文信息或可核验引用不足，保留原处',considered:[],evidence:[]};
    item.failure=source.failure;item.progress=source.progress;item.stage=source.progress?.stage??(batch.flow.analysisCurrent?.sourceId===source.sourceId?batch.flow.analysisCurrent.stage:batch.flow.classificationCurrent?.sourceId===source.sourceId?batch.flow.classificationCurrent.stage:undefined);
    if(source.status==='succeeded'){item.status='archived';item.currentPath=source.currentPath;item.identity=source.currentIdentity;const stat=await lstat(source.currentPath,{bigint:true});item.fileIdentity=JSON.stringify([String(stat.dev),String(stat.ino),String(stat.birthtimeNs)]);}
@@ -46,8 +46,13 @@ export function createLibraryInboxService({batches,workspace,stateDirectory=path
     let item=saved.items.find(value=>value.fileIdentity===fileIdentity);
     if(!item){item={itemId:randomUUID(),libraryId:input.id,fileIdentity,status:'pending',history:[]};saved.items.push(item);}
     if(item.status==='archived'){seen.add(item.itemId);continue;}
-    if(item.hash&&item.hash!==source.hash){item.history.push({hash:item.hash,identity:item.identity,batchId:item.batchId,sourceId:item.sourceId});for(const field of ['batchId','sourceId','analysis','classification','suggestion','targetPath','manuallyEdited','stage','tags','kind'])delete item[field];item.status='pending';item.invalidatedReason='源正文已变化，请重新处理';}
-    else if(item.batchId&&item.currentPath!==source.currentPath){const batch=await snapshot(item.batchId);await batches.rebindSource({batchId:item.batchId,revision:batch.revision,sourceId:item.sourceId,currentPath:source.currentPath});delete item.classification;delete item.targetPath;item.status='needs-classification';item.invalidatedReason='来源位置已变化，请复核分类与归档位置';}
+    if(item.hash&&item.hash!==source.hash||item.batchId&&item.currentPath!==source.currentPath){
+     const bodyChanged=item.hash!==source.hash;item.history.push({hash:item.hash,identity:item.identity,batchId:item.batchId,sourceId:item.sourceId});
+     if(item.batchId){const batch=await snapshot(item.batchId);await batches.rebindSource({batchId:item.batchId,revision:batch.revision,sourceId:item.sourceId,currentPath:source.currentPath});}
+     for(const field of ['classification','targetPath','stage','tags','progress','failure','reviewBasis','error'])delete item[field];
+     if(bodyChanged)for(const field of ['analysis','suggestion','kind'])delete item[field];
+     item.status=!bodyChanged&&item.analysis?'needs-classification':'pending';item.invalidatedReason=bodyChanged?'源正文已变化，请重新处理':'来源位置已变化，请复核分类与归档位置';
+    }
     if(item.status==='missing'&&!item.batchId)item.status='pending';
     Object.assign(item,{identity:source.identity,currentPath:source.currentPath,hash:source.hash,ingestStatus:source.ingestStatus,available:true});seen.add(item.itemId);
    }
@@ -59,16 +64,18 @@ export function createLibraryInboxService({batches,workspace,stateDirectory=path
    if(chosen.some(item=>!item.available||item.ingestStatus==='uncertain'))batchFail('INVALID_SELECTION','来源不可用或关联不明确');
    if(batches.getClassificationRules){const latest=await batches.getClassificationRules(library),stale=chosen.filter(item=>item.batchId&&item.status!=='archived'&&((item.classification?.rulesHash&&item.classification.rulesHash!==latest.rulesHash)||(item.classification?.status!=='confirmed'&&item.classification?.effectiveRulesHash&&item.classification.effectiveRulesHash!==latest.effectiveRulesHash)));for(const batchId of new Set(stale.map(item=>item.batchId))){const batch=await snapshot(batchId);await batches.refreshReview({batchId,revision:batch.revision});}if(stale.length)await sync(saved);}
    const pending=chosen.filter(item=>!item.batchId);
+   let appendedCount=0;
    if(pending.length){
-    if([...groups.values()].some(batch=>['running','pausing'].includes(batch.analysisJob.status)))batchFail('INBOX_BUSY','当前知识库仍在分析，请等待完成后开始新材料');
-    const batch=await batches.create({...library,mode:'inbox',includeIdentities:pending.map(item=>item.identity)});
+    const running=[...groups.values()].find(batch=>['running','pausing'].includes(batch.analysisJob.status));
+    const batch=running?await batches.appendSources({batchId:running.batchId,includeIdentities:pending.map(item=>item.identity)}):await batches.create({...library,mode:'inbox',includeIdentities:pending.map(item=>item.identity)});
+    if(running)appendedCount=pending.length;
     const full=await snapshot(batch.batchId);
     for(const item of pending){const source=full.sources.find(source=>source.identity===item.identity);item.batchId=batch.batchId;item.sourceId=source.sourceId;item.status='waiting';}
     Object.assign(saved,await save(saved));await batches.startAnalysis({batchId:batch.batchId,sourceIds:pending.map(item=>item.sourceId)});
    }
-   const resuming=chosen.filter(item=>item.batchId&&['paused','failed','waiting','needs-classification'].includes(item.status));
+   const resuming=chosen.filter(item=>item.batchId&&['pending','paused','failed','waiting','needs-classification'].includes(item.status));
    for(const batchId of new Set(resuming.map(item=>item.batchId)))await batches.startAnalysis({batchId,sourceIds:resuming.filter(item=>item.batchId===batchId).map(item=>item.sourceId)});
-   await sync(saved);return view(await save(saved));
+   await sync(saved);return {...view(await save(saved)),appendedCount};
   }),
   review:input=>serial(input.id,async()=>{
    await workspace.checked(input.id);if(!input.reviewBasis)batchFail('REVIEW_REQUIRED','请读取当前审核依据后保存');const saved=await record(input.id);await sync(saved);const [item]=select(saved,[input.itemId]);

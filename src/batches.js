@@ -5,7 +5,7 @@ import {createNewArchiveWorkflow} from './new-archive-workflow.js';
 import {createHistoryApplication,historyApplicationView} from './history-application.js';
 import {createHistoryWorkflow,historyWorkflowView,assertHistoryAccess} from './history-workflow.js';
 import {withModelContext,modelContext} from './model-concurrency.js';
-import {createBatchJobs,analysisJobView,assertAnalysisAccess,assertAnalysisReviewAccess,jobOwner} from './batch-jobs.js';
+import {createBatchJobs,analysisJobView,assertAnalysisAccess,assertAnalysisReviewAccess,discardAnalysisSource,jobOwner} from './batch-jobs.js';
 import {batchView} from './batch-view.js';
 import {canConfirmRecommendedCategory} from './category-confirmation.js';
 import {sameReviewBasis} from './review-basis.js';
@@ -52,7 +52,28 @@ export function createBatchService({strategies={},planning,backup=createBackup,m
   const sources=await Promise.all(discovered.sources.map(async source=>{const stat=await lstat(source.currentPath,{bigint:true});return {...source,sourceId:randomUUID(),fileIdentity:JSON.stringify([String(stat.dev),String(stat.ino),String(stat.birthtimeNs)]),currentIdentity:source.currentIdentity??source.identity,selected:false};}));
   const batch=await store.create({...base,sources,flow:discovered.flow??{},slices:[],phase:'analysis',events:[]});return view(batch);
  }
- async function rebindSource(input){return operate(input,'review-running',async batch=>{
+ async function rebindSource(input){
+  const before=await store.get(input.batchId);
+  if(before.mode==='inbox')return view(await sourceTransaction(input.batchId,async record=>{
+   assertExecutionScene(record);assertHistoryAccess(record);
+   if(active.has(record.batchId)||activeLibraries.has(record.libraryPath.toLowerCase()))batchFail('BATCH_BUSY','当前知识库正在执行其他操作');
+   const source=record.sources.find(value=>value.sourceId===input.sourceId);if(!source)batchFail('INVALID_SOURCE','文件整理项不存在');
+   const found=(await discoverSources(record)).sources.find(value=>value.currentPath===input.currentPath);if(!found)batchFail('STALE_SOURCE','来源已不存在');
+   const stat=await lstat(found.currentPath,{bigint:true}),fileIdentity=JSON.stringify([String(stat.dev),String(stat.ino),String(stat.birthtimeNs)]);
+   if(source.fileIdentity!==fileIdentity)batchFail('STALE_SOURCE','无法证明仍为同一份源文件');
+   const bodyChanged=source.hash!==found.hash,pathChanged=source.currentPath!==found.currentPath;
+   if(!bodyChanged&&!pathChanged)return record;
+   source.history??=[];source.history.push({hash:source.hash,currentPath:source.currentPath,analysis:source.analysis,classification:source.classification,frozenPlan:source.frozenPlan,confirmedName:source.confirmedName});
+   discardAnalysisSource(record,source.sourceId);
+   if(pathChanged&&!bodyChanged)await planning.commitIdentityMappings?.({sourceRoot:record.sourceRoot,targetRoot:record.sourceRoot,libraryPath:record.libraryPath,executionId:'scan-'+randomUUID(),mappings:[{from:source.currentPath,to:found.currentPath,hash:found.hash}]});
+   await planning.invalidateReview?.({...record,identity:found.identity,clearClassification:true});
+   Object.assign(source,found,{currentIdentity:found.identity,selected:false,status:!bodyChanged&&source.analysis?'analyzed':'needs-analysis',reviewVersion:(source.reviewVersion??0)+1});
+   for(const field of ['classification','frozenPlan','targetPath','progress','failure','classificationError','skipReason','tags','evolution'])delete source[field];
+   if(bodyChanged)for(const field of ['analysis','suggestion','kind'])delete source[field];
+   for(const field of ['analysisCurrent','classificationCurrent'])if(record.flow[field]?.sourceId===source.sourceId)delete record.flow[field];
+   invalidateSlices(record);return record;
+  }));
+  return operate(input,'review-running',async batch=>{
   const source=batch.sources.find(source=>source.sourceId===input.sourceId);if(!source)batchFail('INVALID_SOURCE','文件整理项不存在');
   const found=(await discoverSources(batch)).sources.find(source=>source.currentPath===input.currentPath);if(!found||found.hash!==source.hash)batchFail('STALE_SOURCE','改名后的源正文已变化');
   const stat=await lstat(found.currentPath,{bigint:true}),identity=JSON.stringify([String(stat.dev),String(stat.ino),String(stat.birthtimeNs)]);
@@ -89,8 +110,24 @@ export function createBatchService({strategies={},planning,backup=createBackup,m
   });
   sourceWrites.set(batchId,next);return next.finally(()=>{if(sourceWrites.get(batchId)===next)sourceWrites.delete(batchId);});
  }
+ async function appendSources(input){
+  const saved=await sourceTransaction(input.batchId,async record=>{
+   if(record.mode!=='inbox')batchFail('INVALID_MODE','只能追加日常收件箱材料');
+   assertExecutionScene(record);assertHistoryAccess(record);
+   if(active.has(record.batchId)||activeLibraries.has(record.libraryPath.toLowerCase()))batchFail('BATCH_BUSY','当前知识库正在执行其他操作');
+   if(analysisJobView(record).status==='pausing')batchFail('BATCH_BUSY','当前知识库正在安全暂停，请等待后手动继续');
+   const discovered=await strategy(record).discover({input:record});
+   if(!Array.isArray(input.includeIdentities)||!input.includeIdentities.length||input.includeIdentities.some(identity=>!discovered.sources.some(source=>source.identity===identity)))batchFail('INVALID_SELECTION','所选材料不在当前来源中');
+   for(const found of discovered.sources.filter(source=>input.includeIdentities.includes(source.identity))){
+    if(record.sources.some(source=>source.currentPath===found.currentPath&&source.hash===found.hash))continue;
+    const stat=await lstat(found.currentPath,{bigint:true}),fileIdentity=JSON.stringify([String(stat.dev),String(stat.ino),String(stat.birthtimeNs)]);
+    record.sources.push({...found,sourceId:randomUUID(),fileIdentity,currentIdentity:found.identity,selected:false});
+   }
+   return record;
+  });return view(saved);
+ }
  async function processSource(job,sourceId,classifying=false){
-  let snapshot,source,version;
+  let snapshot,source,version;const epoch=job.sourceEpochs?.get(sourceId)??0;
   await sourceTransaction(job.batchId,async record=>{
    assertExecutionScene(record);source=record.sources.find(item=>item.sourceId===sourceId);
    if(!source)batchFail('INVALID_SOURCE','处理材料不在当前知识库');
@@ -106,7 +143,7 @@ export function createBatchService({strategies={},planning,backup=createBackup,m
    return record;
   });
   try{
-   const result=await withModelContext({...modelContext(),batchId:job.batchId,articleKey:sourceId,shouldPause:()=>job.status==='pausing'},async()=>{
+   const result=await withModelContext({...modelContext(),batchId:job.batchId,articleKey:sourceId,shouldPause:()=>job.status==='pausing'||(job.sourceEpochs?.get(sourceId)??0)!==epoch},async()=>{
     const actual=digest(await readFile(source.currentPath));if(actual!==version.hash)batchFail('SOURCE_CHANGED','处理期间来源发生变化');
     const discovered=(await discoverSources(snapshot)).sources.find(item=>path.resolve(item.currentPath)===path.resolve(source.currentPath));
     if(!discovered)batchFail('SOURCE_CHANGED','来源已经不存在');
@@ -125,13 +162,13 @@ export function createBatchService({strategies={},planning,backup=createBackup,m
     record.phase='file-review';return record;
    });
   }catch(error){
-   await sourceTransaction(job.batchId,record=>{
-    const current=record.sources.find(item=>item.sourceId===sourceId);if(!same(current))return record;
+   let obsolete=false;await sourceTransaction(job.batchId,record=>{
+    const current=record.sources.find(item=>item.sourceId===sourceId);if(!same(current)){obsolete=true;return record;}
     current.progress={...current.progress,status:error.code==='ANALYSIS_PAUSED'?'paused':'failed',retry:null};
     if(error.code!=='ANALYSIS_PAUSED'){current.status=classifying?'classification-failed':'analysis-failed';current[classifying?'classificationError':'skipReason']=error.message;current.failure={code:error.code??'ANALYSIS_FAILED',message:error.message,attempts:error.attempts??1,scope:error.shared?'model':'article'};}
     for(const field of ['analysisCurrent','classificationCurrent'])if(record.flow[field]?.sourceId===sourceId)record.flow[field].status=current.progress.status;
     return record;
-   });throw error;
+   });if(!obsolete)throw error;
   }
  }
  async function analyzeNext(input){return operate(input,'analysis-running',async(batch,save)=>{const limit=Math.max(1,Math.min(5,Number(input.limit)||1));let count=0;for(const source of batch.sources){if(count>=limit)break;if(input.sourceId&&source.sourceId!==input.sourceId)continue;if(!['pending','analysis-failed','needs-analysis'].includes(source.status)&&!(source.status==='blocked'&&!source.analysis)&&!(input.retryUncertain===true&&source.status==='needs-information'))continue;try{
@@ -213,9 +250,9 @@ export function createBatchService({strategies={},planning,backup=createBackup,m
  async function prepareOriginal(input){if(input.writersPaused!==true)batchFail('WRITERS_NOT_PAUSED','请暂停写入');return operate(input,'authorization-running',async(batch,save)=>{const slice=sliceOf(batch,input.sliceId);if(slice.status!=='validated')batchFail('INVALID_PHASE','请先完成副本验证及恢复演练');await fresh(batch,batch.sources.filter(s=>slice.sourceIds.includes(s.sourceId)));if(slice.planManifestPath){const authorization=await original.prepare({planManifestPath:slice.planManifestPath,validationJournalPath:slice.validationJournalPath,recoveryReportPath:slice.recoveryReportPath,writersPaused:true});slice.authorizationPlanPath=authorization.authorizationPlanPath;slice.authorization={items:authorization.selectedItems,originalPath:authorization.originalPath,backupPath:authorization.backupPath,validationPath:authorization.validationPath,recoveryPath:authorization.recoveryPath};}slice.status='authorized';batch.phase='original-review';});}
  async function reconcile(batch,slice){const mappings=[];for(const item of slice.historicalResult?.items??[]){if(item.status!=='succeeded')continue;const from=path.join(batch.libraryPath,item.from),to=path.join(batch.libraryPath,item.to);mappings.push({from,to,sourceRoot:path.join(batch.libraryPath,'raw/sources'),targetRoot:path.join(batch.libraryPath,'raw/sources'),hash:digest(await readFile(to))});}mappings.push(...(slice.archiveResult?.committedMappings??[]));if(planning.commitIdentityMappings){const groups=new Map();for(const mapping of mappings){const sourceRoot=mapping.sourceRoot??batch.sourceRoot,targetRoot=mapping.targetRoot??path.join(batch.libraryPath,'raw/sources'),key=sourceRoot+'|'+targetRoot;if(!groups.has(key))groups.set(key,{sourceRoot,targetRoot,mappings:[]});groups.get(key).mappings.push(mapping);}let index=0;for(const group of groups.values())await planning.commitIdentityMappings({...group,executionId:slice.sliceId+':'+index++,libraryPath:batch.libraryPath});}for(const source of batch.sources){const mapping=mappings.find(m=>path.resolve(m.from)===path.resolve(source.currentPath));if(mapping){source.currentPath=mapping.to;source.currentIdentity=path.relative(mapping.targetRoot??batch.sourceRoot,mapping.to).replaceAll('\\','/');source.hash=mapping.hash;source.status='succeeded';source.selected=false;}else if(!['succeeded','skipped','blocked'].includes(source.status)){const actual=digest(await readFile(source.currentPath));if(actual!==source.hash){source.hash=actual;source.status='needs-analysis';source.selected=false;delete source.targetPath;}}}}
  async function applySlice(input){if(input.approved!==true||input.writersPaused!==true)batchFail('REVIEW_REQUIRED','请确认原库执行并暂停写入');return operate(input,'apply-running',async(batch,save)=>{const slice=sliceOf(batch,input.sliceId);if(slice.status==='complete'){batch.phase='batch-progress';return;}if(!['authorized','applying'].includes(slice.status)&&!(slice.status==='failed'&&slice.archiveResult))batchFail('INVALID_PHASE','请先审核原库执行方案');slice.status='applying';await save();if(slice.authorizationPlanPath){const resultPath=`${slice.authorizationPlanPath}.result.json`;const exists=await lstat(resultPath).catch(e=>{if(e.code==='ENOENT')return null;throw e;});const result=exists?await original.get({resultPath}):await original.execute({authorizationPlanPath:slice.authorizationPlanPath,approved:true,writersPaused:true});slice.originalResultPath=result.resultPath;slice.originalJournalPath=result.journalPath;slice.historicalResult={status:result.status,items:result.items,modelAttempts:result.modelAttempts,afterProof:result.afterProof,indexProof:result.indexProof,error:result.error};await save();if(!success(result)){slice.status='failed';batchFail('ORIGINAL_FAILED','原库执行未全部成功，保留现场并停止后续归档');}}if(slice.newFiles?.length){slice.archiveResult=await strategy(batch).archive({batch,slice,artifactDirectory:slice.artifactDirectory,planning});await save();if(slice.archiveResult.status!=='complete'){slice.status='failed';if(slice.archiveResult.error?.code==='STALE_ASSOCIATION')for(const source of batch.sources.filter(source=>slice.newFiles.some(file=>file.sourceId===source.sourceId))){source.status='needs-analysis';source.selected=false;delete source.targetPath;}batchFail('ARCHIVE_FAILED','新材料归档停止，请查看保留的来源与日志');}}await reconcile(batch,slice);slice.status='complete';batch.phase='batch-progress';});}
- const jobs=createBatchJobs({store,view,step:analyzeNext,classify:classifyNext,processSource,proposeTree:treeAction,
+ const jobs=createBatchJobs({store,view,step:analyzeNext,classify:classifyNext,processSource,proposeTree:treeAction,transaction:sourceTransaction,
   checkIdle:batch=>{assertExecutionScene(batch);assertReviewRefreshAllowed(batch);assertHistoryAccess(batch);if(active.has(batch.batchId)||activeLibraries.has(batch.libraryPath.toLowerCase()))batchFail('BATCH_BUSY','该知识库已有批次正在处理');if(batch.slices.some(slice=>slice.status==='applying'))batchFail('EXECUTION_INTERRUPTED','原库执行已开始，请先处理执行结果');},
-  prepare:async job=>{const batch=await store.get(job.batchId);await store.update(batch.batchId,batch.revision,async record=>{
+  prepare:async job=>{await sourceTransaction(job.batchId,async record=>{
    if(record.sources.some(source=>(!job.sourceIds||job.sourceIds.includes(source.sourceId))&&source.status.endsWith('failed')))await planning.resetModelFailure?.(record);
    await refreshReviewState(record,{planning,checkAnalysisConfig:true});
    return record;
@@ -224,5 +261,5 @@ export function createBatchService({strategies={},planning,backup=createBackup,m
  const confirmNewArchive=createNewArchiveWorkflow({store,view,operate,strategy,planning,fresh,reconcile});
  const history=createHistoryWorkflow({store,view,fresh,strategy,planning,backup,migration,recovery,checkIdle:batch=>{assertAnalysisAccess(batch,{});if(active.has(batch.batchId)||activeLibraries.has(batch.libraryPath.toLowerCase()))batchFail('BATCH_BUSY','该知识库正在处理另一操作');}});
  const application=createHistoryApplication({store,view,fresh,original,strategy,reconcile,planning,checkIdle:batch=>{assertAnalysisAccess(batch,{});assertHistoryAccess(batch);if(active.has(batch.batchId)||activeLibraries.has(batch.libraryPath.toLowerCase()))batchFail('BATCH_BUSY','该知识库已有任务正在执行');}});
- return {...(planning.getClassificationRules?{getClassificationRules:input=>planning.getClassificationRules(input)}:{}),modelConcurrency:planning.modelConcurrency,...history,...jobs,confirmNewArchive,refreshReview,create,rebindSource,getReport:async input=>{const {batch,answer,error,application:observedApplication}=await application.readSnapshot(input);const report=buildBatchReport(await readArchiveReportEvidence(batch),{...input,isActive:answer.report.status==='running',observedApplication});if(error){report.status='needs-recovery';report.error={code:error.code??'EVIDENCE_READ_FAILED',message:error.message};}return report;},applyHistoryPlan:application.applyHistoryPlan,queryHistoryApplication:application.get,get:application.get,list:input=>store.list(input,record=>view(record,{limit:1})),analyzeNext,classifyNext,confirmRecommendedCategories,confirmPlans,reviewItem,treeAction,prepareSlice,replanSlice,validateSlice,cancelSlice,prepareOriginal,applySlice};
+ return {...(planning.getClassificationRules?{getClassificationRules:input=>planning.getClassificationRules(input)}:{}),modelConcurrency:planning.modelConcurrency,...history,...jobs,confirmNewArchive,refreshReview,create,appendSources,rebindSource,getReport:async input=>{const {batch,answer,error,application:observedApplication}=await application.readSnapshot(input);const report=buildBatchReport(await readArchiveReportEvidence(batch),{...input,isActive:answer.report.status==='running',observedApplication});if(error){report.status='needs-recovery';report.error={code:error.code??'EVIDENCE_READ_FAILED',message:error.message};}return report;},applyHistoryPlan:application.applyHistoryPlan,queryHistoryApplication:application.get,get:application.get,list:input=>store.list(input,record=>view(record,{limit:1})),analyzeNext,classifyNext,confirmRecommendedCategories,confirmPlans,reviewItem,treeAction,prepareSlice,replanSlice,validateSlice,cancelSlice,prepareOriginal,applySlice};
 }

@@ -3,6 +3,26 @@ import assert from 'node:assert/strict';
 import {createInboxDocument} from './helpers/page-dom.js';
 import {createLibraryInboxHome} from '../public/library-inbox.js';
 
+test('分析中刷新追加明确显示新增数量，已有编辑焦点草稿与选择保持可用',async t=>{
+ const document=createInboxDocument(),old=Object.getOwnPropertyDescriptor(globalThis,'document');Object.defineProperty(globalThis,'document',{value:document,configurable:true});t.after(()=>old?Object.defineProperty(globalThis,'document',old):delete globalThis.document);t.mock.method(globalThis,'setInterval',()=>0);
+ const tasks=document.createElement('div'),featured=document.createElement('div'),more=document.createElement('button');document.body.replaceChildren(tasks,featured,more);
+ const ready={itemId:'ready',identity:'已完成.md',status:'reviewable',available:true,suggestion:'建议.md',reviewBasis:{sourceHash:'same',reviewVersion:0},classification:{category:'',options:['']}};
+ let items=[ready,{itemId:'long',identity:'长文.md',status:'analyzing',available:true,progress:{completed:2,totalSteps:9},stage:'segment'}],startInput;
+ t.mock.method(globalThis,'fetch',async(url,options)=>{
+  if(url==='/api/session')return {ok:true,json:async()=>({token:'test'})};
+  if(url==='/api/inbox/scan')items=[...items,{itemId:'new',identity:'新增.md',status:'pending',available:true}];
+  if(url==='/api/inbox/start'){startInput=JSON.parse(options.body);items=items.map(item=>item.itemId==='new'?{...item,status:'waiting'}:item);}
+  return {ok:true,json:async()=>structuredClone({items,analysisActive:true,analysisProgress:{completed:1,total:items.length},...(url==='/api/inbox/start'?{appendedCount:1}:{})})};
+ });
+ const home=createLibraryInboxHome({tasks,featured,more,getLibrary:()=>({id:'library',valid:true}),history:()=>{}});await home.load();
+ const choose=id=>tasks.querySelectorAll('article').find(card=>card.textContent.includes(id)).querySelector('input');const existing=choose('已完成.md');existing.checked=true;await existing.dispatchEvent({type:'change'});
+ const name=tasks.querySelectorAll('input').find(input=>input.getAttribute('aria-label')==='归档名称 已完成.md');name.value='手工草稿.md';await name.dispatchEvent({type:'input'});name.focus();name.selectionStart=4;
+ await home.scan();assert.equal(tasks.querySelectorAll('input').find(input=>input.getAttribute('aria-label')==='归档名称 已完成.md'),name);assert.equal(document.activeElement,name);assert.equal(name.value,'手工草稿.md');assert.equal(existing.checked,true);
+ const additional=choose('新增.md');additional.checked=true;await additional.dispatchEvent({type:'change'});const append=tasks.querySelectorAll('button').find(button=>button.textContent==='追加所选文件');assert.ok(append);assert.equal(append.disabled,false);
+ await append.click();assert.deepEqual(startInput.itemIds,['ready','new']);assert.match(tasks.textContent,/已追加 1 份文件/);assert.equal(document.activeElement,name);assert.equal(name.selectionStart,4);assert.equal(name.disabled,false);assert.equal(existing.checked,true);assert.equal(additional.checked,true);assert.match(tasks.textContent,/手工草稿|已完成/);
+ await home.load();assert.equal(name.value,'手工草稿.md');assert.match(tasks.textContent,/已追加 1 份文件/);
+});
+
 test('后台刷新独立更新另一材料进度，保留当前输入节点、焦点、光标与勾选',async t=>{
  const document=createInboxDocument(),old=Object.getOwnPropertyDescriptor(globalThis,'document');Object.defineProperty(globalThis,'document',{value:document,configurable:true});t.after(()=>old?Object.defineProperty(globalThis,'document',old):delete globalThis.document);t.mock.method(globalThis,'setInterval',()=>0);
  const tasks=document.createElement('div'),featured=document.createElement('div'),more=document.createElement('button');document.body.replaceChildren(tasks,featured,more);
