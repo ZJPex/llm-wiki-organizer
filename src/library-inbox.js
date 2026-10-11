@@ -5,11 +5,13 @@ import {randomUUID} from 'node:crypto';
 import {createBatchStore,batchFail} from './batch-store.js';
 import {discoverSources} from './batch-sources.js';
 import {suggestionProgress} from './classification-result.js';
+import {lifecycleProgress} from './lifecycle-progress.js';
 
 const queues=new Map();
 // 文件身份与路径分开保存；扫描只发现来源，不发起模型请求。
 export function createLibraryInboxService({batches,workspace,stateDirectory=path.join(workspace?.stateDirectory??path.join(os.homedir(),'.llm-wiki-organizer','libraries'),'inbox')}={}){
  const store=createBatchStore({stateDirectory});
+ const hasRemaining=batch=>batch.sources.some(source=>(!batch.analysisJob.sourceIds||batch.analysisJob.sourceIds.includes(source.sourceId))&&(['pending','needs-analysis','analysis-failed','analyzed','named','classification-failed'].includes(source.status)||(source.status==='blocked'&&!source.analysis)));
  async function serial(id,action){const key=path.resolve(stateDirectory)+'|'+id,previous=queues.get(key)??Promise.resolve(),next=previous.catch(()=>{}).then(action);queues.set(key,next);try{return await next;}finally{if(queues.get(key)===next)queues.delete(key);}}
  async function record(id){let cursor=0;do{const page=await store.list({cursor,limit:50}),found=page.records.find(value=>value.libraryId===id);if(found)return found;cursor=page.nextCursor;}while(cursor!==null);return store.create({libraryId:id,items:[]});}
  async function snapshot(batchId){for(let attempt=0;attempt<5;attempt++){let cursor=0,first,sources=[],changed=false;do{const page=await batches.get({batchId,cursor,limit:50});first??=page;if(first.revision!==page.revision){changed=true;break;}sources.push(...page.sources);cursor=page.nextCursor;}while(cursor!==null);if(!changed)return {...first,sources};}batchFail('INBOX_BUSY','进度持续更新，请稍后重试读取');}
@@ -32,6 +34,10 @@ export function createLibraryInboxService({batches,workspace,stateDirectory=path
    else if(source.analysis&&!source.analysis.uncertain){item.status=source.classification?.category!==null&&source.classification?.category!==undefined&&item.suggestion?'reviewable':'needs-classification';}
    else item.status=['running','pausing'].includes(batch.analysisJob.status)?'analyzing':['interrupted','paused','failed'].includes(batch.analysisJob.status)?'paused':'waiting';
   }
+  saved.analysisJobs=[...groups.values()].filter(batch=>['running','pausing','interrupted'].includes(batch.analysisJob.status)||hasRemaining(batch)).map(batch=>batch.analysisJob);
+  // 材料追加到新执行记录后，旧记录的累计请求仍属于本库；ID 去重避免重复计量。
+  saved.modelBatchIds=[...new Set([...(saved.modelBatchIds??[]),...saved.items.flatMap(item=>(item.history??[]).map(previous=>previous.batchId).filter(Boolean)),...groups.keys()])];
+  saved.modelConcurrency=batches.modelConcurrency?.snapshot();saved.modelRequests=batches.modelConcurrency?.requestsForMany?.(saved.modelBatchIds);saved.lifecycle=lifecycleProgress(saved.items,saved.analysisJobs);
   saved.analysisActive=[...groups.values()].some(batch=>['running','pausing'].includes(batch.analysisJob.status));return groups;
  }
  const save=saved=>store.update(saved.batchId,saved.revision,()=>saved);
@@ -45,9 +51,11 @@ export function createLibraryInboxService({batches,workspace,stateDirectory=path
   };
   saved.reviewCheck={status:'checked',checkedAt:new Date().toISOString(),sharedValidationStale:checked.some(batch=>batch.reviewCheck?.sharedValidationStale),...Object.fromEntries([['affectedItemIds','affectedSourceIds'],['retainedItemIds','retainedClassificationSourceIds'],['analysisNeededItemIds','analysisNeededSourceIds'],['classificationNeededItemIds','classificationNeededSourceIds'],['reviewedItemIds','reviewedSourceIds'],['archivedItemIds','archivedSourceIds'],['resumeItemIds','resumeSourceIds']].map(([field,sourceField])=>[field,checked.flatMap(batch=>mapIds(batch,sourceField))]))};
  }
- const view=value=>({libraryId:value.libraryId,revision:value.revision,analysisActive:value.analysisActive??false,reviewCheck:value.reviewCheck?{...value.reviewCheck,status:value.analysisActive?'waiting-for-safe-pause':value.reviewCheck.status}:null,analysisProgress:{total:value.items.filter(item=>item.batchId).length,completed:value.items.filter(item=>item.batchId&&(item.analysis||item.status==='needs-information')).length,remaining:value.items.filter(item=>['waiting','analyzing','paused'].includes(item.status)).length,failed:value.items.filter(item=>item.status==='failed').length},suggestionProgress:suggestionProgress(value.items),items:value.items.map(({fileIdentity,batchId,sourceId,...item})=>item)});
+ const view=value=>({libraryId:value.libraryId,revision:value.revision,lifecycle:lifecycleProgress(value.items,value.analysisJobs??[]),analysisJobs:value.analysisJobs??[],modelConcurrency:value.modelConcurrency,modelRequests:value.modelRequests,modelRequestScope:"library",analysisActive:value.analysisActive??false,reviewCheck:value.reviewCheck?{...value.reviewCheck,status:value.analysisActive?'waiting-for-safe-pause':value.reviewCheck.status}:null,analysisProgress:{total:value.items.filter(item=>item.batchId).length,completed:value.items.filter(item=>item.batchId&&(item.analysis||item.status==='needs-information')).length,remaining:value.items.filter(item=>['waiting','analyzing','paused'].includes(item.status)).length,failed:value.items.filter(item=>item.status==='failed').length},suggestionProgress:suggestionProgress(value.items),items:value.items.map(({fileIdentity,batchId,sourceId,...item})=>item)});
  function select(saved,ids){if(!Array.isArray(ids)||!ids.length||new Set(ids).size!==ids.length)batchFail('INVALID_SELECTION','请选择文件');const chosen=ids.map(id=>saved.items.find(item=>item.itemId===id));if(chosen.some(item=>!item))batchFail('INVALID_SELECTION','所选文件不属于当前知识库');return chosen;}
  return {
+  pause:input=>serial(input.id,async()=>{await workspace.checked(input.id);const saved=await record(input.id),groups=await sync(saved);for(const batch of groups.values())if(batch.analysisJob.status==='running')await batches.pauseAnalysis({batchId:batch.batchId});await sync(saved);return view(await save(saved));}),
+  continue:input=>serial(input.id,async()=>{await workspace.checked(input.id);const saved=await record(input.id),groups=await sync(saved);if(saved.analysisActive)batchFail('INBOX_BUSY','请等待当前分析安全暂停或完成');for(const batch of groups.values())if(batch.analysisJob.status==='interrupted'||(['paused','failed','partial'].includes(batch.analysisJob.status)&&hasRemaining(batch))){await batches.continueAnalysis({batchId:batch.batchId});break;}await sync(saved);return view(await save(saved));}),
   list:input=>serial(input.id,async()=>{const library=await workspace.checked(input.id);const saved=await record(input.id);await sync(saved);return {...view(await save(saved)),...(batches.getClassificationRules?await batches.getClassificationRules(library):{classificationRules:[]})};}),
   recheck:input=>serial(input.id,async()=>{await workspace.checked(input.id);const saved=await record(input.id);await recheck(saved);return view(await save(saved));}),
   scan:input=>serial(input.id,async()=>{

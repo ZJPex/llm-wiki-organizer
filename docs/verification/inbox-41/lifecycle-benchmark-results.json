@@ -1,0 +1,44 @@
+{
+  "results": [
+    {
+      "limit": 1,
+      "durationMs": 3259,
+      "peak": 1,
+      "actualCalls": 19,
+      "stageCalls": {
+        "segment": 11,
+        "category-search": 2,
+        "category-choice": 2,
+        "synthesis": 4
+      },
+      "coverage": true,
+      "completeSuggestions": 2,
+      "retries": 0,
+      "repairs": 0,
+      "delayMs": 120,
+      "model": "controlled-latency",
+      "pipeline": "workspace/save → inbox/scan → inbox/start → inbox/list"
+    },
+    {
+      "limit": 3,
+      "durationMs": 1915,
+      "peak": 3,
+      "actualCalls": 19,
+      "stageCalls": {
+        "segment": 11,
+        "category-search": 2,
+        "category-choice": 2,
+        "synthesis": 4
+      },
+      "coverage": true,
+      "completeSuggestions": 2,
+      "retries": 0,
+      "repairs": 0,
+      "delayMs": 120,
+      "model": "controlled-latency",
+      "pipeline": "workspace/save → inbox/scan → inbox/start → inbox/list"
+    }
+  ],
+  "speedup": 1.7,
+  "scope": "仅模型替身延迟与真实临时库公开流水线，非供应商性能"
+}

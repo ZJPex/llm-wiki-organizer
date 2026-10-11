@@ -6,6 +6,7 @@ import {atomicRename} from './atomic-rename.js';
 import {setTimeout as delay} from 'node:timers/promises';
 import {analysisVersion} from './analysis-version.js';
 import {MODEL_RETRY_POLICY,safeModelFailure,modelFailure} from './model-failure.js';
+import {createModelMeasurement,combineMeasurements} from './model-measurement.js';
 
 const contexts=new AsyncLocalStorage();
 export const withModelContext=(context,operation)=>contexts.run(context,operation);
@@ -13,10 +14,11 @@ export const modelContext=()=>contexts.getStore();
 export function analysisPaused(){return Object.assign(new Error('分析已暂停，已发出的请求完成后停止'),{code:'ANALYSIS_PAUSED'});}
 export function createModelConcurrency({stateDirectory}={}){
  const file=stateDirectory&&path.join(stateDirectory,'model-concurrency.json');
- let limit=3,active=0,completed=0,failed=0,initialized=false,initializing,settings=Promise.resolve(),dispatch=0,priorityBurst=0;const waiting=[],activeBatches=new Map(),lastDispatch=new Map();
+ const measurement=createModelMeasurement({stateDirectory});
+ let limit=3,active=0,initialized=false,initializing,settings=Promise.resolve(),dispatch=0,priorityBurst=0;const waiting=[],activeBatches=new Map(),lastDispatch=new Map();
  let retrying=0;const blocked=new Map(),cooldowns=new Map(),activeModels=new Map();let wake;
- const snapshot=()=>({limit,active,queued:waiting.length,completed,failed,retrying,rateLimited:[...cooldowns.values()].some(until=>until>Date.now()),modelFaults:[...blocked.values()].map(error=>({code:error.code,message:error.message})),converging:active>limit,unit:'organizer-model-calls'});
- async function initialize(){if(initialized)return;if(!initializing)initializing=(async()=>{if(file)try{const saved=JSON.parse(await readFile(file,'utf8'));if(!Number.isSafeInteger(saved.limit)||saved.limit<1)throw new Error('已保存并发设置无效');limit=saved.limit;}catch(error){if(error.code!=='ENOENT')throw error;}initialized=true;})();await initializing;}
+ const snapshot=()=>({limit,active,queued:waiting.length,completed:measurement.snapshot().completed,failed:measurement.snapshot().failed,retrying,modelRequests:measurement.snapshot(),rateLimited:[...cooldowns.values()].some(until=>until>Date.now()),modelFaults:[...blocked.values()].map(error=>({code:error.code,message:error.message})),converging:active>limit,unit:'organizer-model-calls'});
+ async function initialize(){if(initialized)return;if(!initializing)initializing=(async()=>{if(file)try{const saved=JSON.parse(await readFile(file,'utf8'));if(!Number.isSafeInteger(saved.limit)||saved.limit<1)throw new Error('已保存并发设置无效');limit=saved.limit;}catch(error){if(error.code!=='ENOENT')throw error;}await measurement.initialize();initialized=true;})();await initializing;}
  // 优先补全汇总与分类，但持续保留正文分段机会；同一层级按文章轮流取得额度。
  function take(){
   const eligible=waiting.filter(item=>(cooldowns.get(item.context?.modelKey)??0)<=Date.now()&&(!cooldowns.has(item.context?.modelKey)||!activeModels.get(item.context?.modelKey)));
@@ -35,6 +37,9 @@ export function createModelConcurrency({stateDirectory}={}){
  }
  return {
   snapshot,
+  registerBatch:async batchId=>{await initialize();await measurement.register(batchId);},
+  requestsFor:batchId=>({...measurement.snapshot(batchId),queued:waiting.filter(item=>item.context?.batchId===batchId).length}),
+  requestsForMany:batchIds=>({...combineMeasurements(batchIds.map(id=>measurement.snapshot(id))),queued:waiting.filter(item=>batchIds.includes(item.context?.batchId)).length}),
   activeFor:batchId=>activeBatches.get(batchId)??0,
   async get(){await initialize();return snapshot();},
   async set(value){if(!Number.isSafeInteger(value)||value<1)throw new Error('并发上限必须是合法正整数');const update=settings.then(async()=>{await initialize();if(file){await mkdir(path.dirname(file),{recursive:true});const temporary=`${file}.${randomUUID()}.tmp`;await writeFile(temporary,JSON.stringify({limit:value}),{flag:'wx'});await atomicRename(temporary,file);}limit=value;drain();return snapshot();});settings=update.catch(()=>{});return update;},
@@ -47,7 +52,9 @@ export function createModelConcurrency({stateDirectory}={}){
      try{return await this.run(async()=>{try{
       if(attempt>1)await context.onModelProgress?.({retry:{status:'retrying',attempt,maxAttempts:MODEL_RETRY_POLICY.attempts}});
       const stoppedError=stopped(context);if(stoppedError)throw stoppedError;
-      const startedAt=Date.now(),result=await operation();if((cooldowns.get(modelKey)??0)<=startedAt)cooldowns.delete(modelKey);if(attempt>1)await context.onModelProgress?.({retry:null});return result;
+      const ticket=await measurement.start(context.batchId,request,attempt);const paused=stopped(context);if(paused){await measurement.cancel(ticket);throw paused;}const startedAt=Date.now();let result;
+      try{result=await operation();}catch(error){await measurement.finish(ticket,false,Date.now()-startedAt);throw error;}
+      await measurement.finish(ticket,true,Date.now()-startedAt);if((cooldowns.get(modelKey)??0)<=startedAt)cooldowns.delete(modelKey);if(attempt>1)await context.onModelProgress?.({retry:null});return result;
      }catch(original){
       const error=safeModelFailure(original);error.attempts=attempt;
       if(error.shared)blocked.set(modelKey,error);
@@ -62,6 +69,6 @@ export function createModelConcurrency({stateDirectory}={}){
     }
    });
   },
-  async run(operation){await initialize();const context=contexts.getStore(),error=stopped(context);if(error)throw error;await new Promise((resolve,reject)=>{waiting.push({resolve,reject,context});drain();});try{const result=await operation();completed++;return result;}catch(error){failed++;throw error;}finally{active--;if(context?.modelKey){const count=activeModels.get(context.modelKey)-1;count?activeModels.set(context.modelKey,count):activeModels.delete(context.modelKey);}if(context?.batchId){const count=activeBatches.get(context.batchId)-1;count?activeBatches.set(context.batchId,count):activeBatches.delete(context.batchId);}drain();}},
+  async run(operation){await initialize();const context=contexts.getStore(),error=stopped(context);if(error)throw error;await new Promise((resolve,reject)=>{waiting.push({resolve,reject,context});drain();});try{return await operation();}finally{active--;if(context?.modelKey){const count=activeModels.get(context.modelKey)-1;count?activeModels.set(context.modelKey,count):activeModels.delete(context.modelKey);}if(context?.batchId){const count=activeBatches.get(context.batchId)-1;count?activeBatches.set(context.batchId,count):activeBatches.delete(context.batchId);}drain();}},
  };
 }

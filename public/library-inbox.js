@@ -1,6 +1,7 @@
 import {element} from './batch-ui.js';
 import {appendNewCategoryReview} from './new-category-review.js';
 import {appendClassificationRuleReview,appendClassificationRules} from './classification-rule-review.js';
+import {modelConcurrencyControls} from './model-concurrency-ui.js';
 
 export async function requestInbox(action,input){
  const {token}=await(await fetch('/api/session')).json();
@@ -14,6 +15,7 @@ const control=(label,action,primary=false)=>{const button=element('button',label
 export function createLibraryInboxHome({tasks,featured,more,getLibrary,history}){
  let items=[],generation=0,busy=false,selected=new Set(),drafts=new Map(),libraryId=null,writersPaused=false,analysisProgress=null,analysisActive=false,reviewCheck=null,classificationRules=[];
  const cards=new Map(),toolbarHost=element('div'),listHost=element('div'),empty=element('p','收件箱还没有材料。点击“刷新发现文件”执行一次扫描，再勾选需要整理的文件。');
+ const statusHost=element('div'),metricsHost=element('div'),jobMessage=element('p'),pause=control('暂停本库分析',()=>run(async()=>{await requestInbox('pause',{id:libraryId});await load();})),resume=control('继续本库分析',()=>run(async()=>{await requestInbox('continue',{id:libraryId});await load();})),metrics=modelConcurrencyControls(metricsHost);statusHost.append(jobMessage,pause,resume);let snapshot={};
  const message=element('p');message.setAttribute('role','status');
  async function run(action){if(busy)return;busy=true;const version=generation;message.textContent='正在处理…';try{await action();if(version===generation)message.textContent='操作已保存';}catch(error){if(version===generation)message.textContent=error.message;}finally{if(version===generation){busy=false;render();}}}
  const chosen=()=>items.filter(item=>selected.has(item.itemId));
@@ -21,13 +23,17 @@ export function createLibraryInboxHome({tasks,featured,more,getLibrary,history})
   const library=getLibrary();if(!library?.valid){clear(library?'设置已失效，请先修正设置。':'请先保存知识库设置。');return;}
   const version=generation,result=await requestInbox(action,{id:library.id});if(version!==generation||getLibrary()?.id!==library.id)return;
   libraryId=library.id;
+  snapshot=result;
   for(const item of result.items){const before=items.find(value=>value.itemId===item.itemId);if(before&&(before.hash!==item.hash||(before.reviewBasis&&JSON.stringify(before.reviewBasis)!==JSON.stringify(item.reviewBasis))||(before.reviewVersion??0)!==(item.reviewVersion??0))){selected.delete(item.itemId);const draft=drafts.get(item.itemId);if(draft)draft.invalidated=true;}}
   items=result.items;analysisProgress=result.analysisProgress;classificationRules=result.classificationRules??classificationRules;analysisActive=result.analysisActive??items.some(item=>['analyzing','waiting'].includes(item.status));reviewCheck=result.reviewCheck;render();
  }
  function clear(text='正在加载收件箱…'){generation++;busy=false;items=[];selected=new Set();drafts=new Map();classificationRules=[];cards.clear();listHost.replaceChildren();libraryId=null;tasks.replaceChildren(element('p',text));featured.replaceChildren();more.hidden=true;}
  function render(){
   if(libraryId!==getLibrary()?.id)return;
-  if(toolbarHost.parentNode!==tasks)tasks.replaceChildren(toolbarHost,empty,listHost);featured.replaceChildren();more.hidden=true;
+  if(toolbarHost.parentNode!==tasks)tasks.replaceChildren(statusHost,metricsHost,toolbarHost,empty,listHost);featured.replaceChildren();more.hidden=true;
+  metricsHost.hidden=!snapshot.modelConcurrency;statusHost.hidden=!snapshot.lifecycle;metrics.update(snapshot);const lifecycle=snapshot.lifecycle;
+  jobMessage.textContent=({running:'后台分析中，可以离开页面',pausing:'正在暂停：停止新派发，等待在途结果保存',paused:'已暂停，已完成结果保留',interrupted:'服务曾中断，等待手动继续；中断期间在途计量未知',failed:'分析已结束，修复原因后手动继续',partial:'所选范围已处理，其他材料可明确选择后启动','awaiting-review':'等待人工审核，分析完成不等于归档完成',archived:'材料已归档',exceptions:'存在待定或保留原处材料',idle:'等待选择材料开始整理'})[lifecycle?.status]??'';
+  pause.hidden=!['running','pausing'].includes(lifecycle?.status);pause.disabled=busy||!lifecycle?.allowedActions?.includes('pause');resume.hidden=!lifecycle?.allowedActions?.includes('continue');resume.disabled=busy||analysisActive;
   const counts=items.reduce((value,item)=>(value[item.status]=(value[item.status]??0)+1,value),{});
   featured.className='home-guidance';featured.append(element('p',`${items.filter(item=>item.status!=='archived').length} 份未归档 · 可审核 ${counts.reviewable??0} · 分类待定 ${counts['needs-classification']??0} · 已确认 ${counts.confirmed??0} · 失败 ${counts.failed??0}`));
   if(analysisProgress)featured.append(element('p',`分析处理完成 ${analysisProgress.completed} / ${analysisProgress.total} · 信息不足 ${counts['needs-information']??0} · 已归档 ${counts.archived??0}`));
@@ -84,6 +90,6 @@ export function createLibraryInboxHome({tasks,featured,more,getLibrary,history})
   }
   if(!tasks.querySelector('details')){const old=element('details'),summary=element('summary','历史记录与恢复');old.append(summary);const content=element('div');old.append(content);summary.onclick=()=>history(content);tasks.append(old);}
  }
- const timer=setInterval(()=>{if(!busy&&items.some(item=>['analyzing','waiting'].includes(item.status)))void load().catch(error=>message.textContent=error.message);},1200);timer.unref?.();
+ const timer=setInterval(()=>{if(!busy&&(analysisActive||items.some(item=>['analyzing','waiting'].includes(item.status))))void load().catch(error=>message.textContent=error.message);},1200);timer.unref?.();
  return {clear,load,scan:()=>run(()=>load('scan'))};
 }

@@ -5,6 +5,7 @@ import {createNewArchiveWorkflow} from './new-archive-workflow.js';
 import {createHistoryApplication,historyApplicationView} from './history-application.js';
 import {createHistoryWorkflow,historyWorkflowView,assertHistoryAccess} from './history-workflow.js';
 import {withModelContext,modelContext} from './model-concurrency.js';
+import {lifecycleProgress,batchLifecycleItems} from './lifecycle-progress.js';
 import {createBatchJobs,analysisJobView,assertAnalysisAccess,assertAnalysisReviewAccess,jobOwner} from './batch-jobs.js';
 import {batchView} from './batch-view.js';
 import {canConfirmRecommendedCategory} from './category-confirmation.js';
@@ -30,7 +31,7 @@ export function createBatchService({strategies={},planning,backup=createBackup,m
  planning??=createPlanningService({stateDirectory:stateDirectory?path.join(stateDirectory,'planning'):undefined});
  const strategy=batch=>{const selected=strategies[batch.mode];if(!selected)batchFail('INVALID_MODE','整理模式尚不可用');return selected;};
  const reportActive=batch=>active.has(batch.batchId)||['running','pausing'].includes(analysisJobView(batch).status)||historyWorkflowView(batch).historyValidation?.status==='running'||historyApplicationView(batch).historyApplication?.status==='running';
- const view=(batch,input)=>({...batchView(batch,input,reportActive(batch)),analysisJob:{...analysisJobView(batch),inFlight:analysisJobView(batch).status==='interrupted'?null:planning.modelConcurrency?.activeFor(batch.batchId)??0,measurement:analysisJobView(batch).status==='interrupted'?'unknown':'live'},modelConcurrency:planning.modelConcurrency?.snapshot(),...historyWorkflowView(batch,input),...historyApplicationView(batch,input),...invalidationView(batch,input)});
+ const view=(batch,input)=>({...batchView(batch,input,reportActive(batch)),analysisJob:{...analysisJobView(batch),inFlight:analysisJobView(batch).status==='interrupted'?null:planning.modelConcurrency?.activeFor(batch.batchId)??0,measurement:analysisJobView(batch).status==='interrupted'?'unknown':'live'},modelConcurrency:planning.modelConcurrency?.snapshot(),modelRequests:planning.modelConcurrency?.requestsFor?.(batch.batchId),lifecycle:lifecycleProgress(batchLifecycleItems(batch,analysisJobView(batch)),[analysisJobView(batch)]),...historyWorkflowView(batch,input),...historyApplicationView(batch,input),...invalidationView(batch,input)});
  function assertExecutionScene(batch){if(executionBlock(batch,'review'))batchFail('EXECUTION_INTERRUPTED','存在未处理的执行现场，请从任务报告查询、继续或恢复');}
  function invalidateSlices(batch){assertExecutionScene(batch);for(const slice of batch.slices)if(!['complete','failed','cancelled'].includes(slice.status))slice.status='cancelled';}
  async function current(input){const batch=await store.get(input.batchId);if(batch.revision!==input.revision)batchFail('STALE_BATCH','批次已更新，请重新读取并审核');return batch;}
@@ -50,7 +51,7 @@ export function createBatchService({strategies={},planning,backup=createBackup,m
    discovered.sources=discovered.sources.filter(source=>input.includeIdentities.includes(source.identity));
   }
   const sources=await Promise.all(discovered.sources.map(async source=>{const stat=await lstat(source.currentPath,{bigint:true});return {...source,sourceId:randomUUID(),fileIdentity:JSON.stringify([String(stat.dev),String(stat.ino),String(stat.birthtimeNs)]),currentIdentity:source.currentIdentity??source.identity,selected:false};}));
-  const batch=await store.create({...base,sources,flow:discovered.flow??{},slices:[],phase:'analysis',events:[]});return view(batch);
+  const batch=await store.create({...base,sources,flow:discovered.flow??{},slices:[],phase:'analysis',events:[]});await planning.modelConcurrency?.registerBatch?.(batch.batchId);return view(batch);
  }
  async function rebindSource(input){return operate(input,'review-running',async batch=>{
   const source=batch.sources.find(source=>source.sourceId===input.sourceId);if(!source)batchFail('INVALID_SOURCE','文件整理项不存在');
