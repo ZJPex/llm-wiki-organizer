@@ -9,9 +9,9 @@ export function lifecycleProgress(items,jobs=[]){
   else if(item.progress?.status==='paused'&&!item.classification)counts.waiting++;
   else if(item.status==='reviewable')counts.reviewable++;
   else if(item.status==='failed')counts.failed++;
-  else if(['missing','needs-information','needs-classification','excluded'].includes(item.status))counts.exceptions++;
+  else if(['missing','needs-information','needs-classification','excluded','legacy-conflict','legacy-recovery'].includes(item.status))counts.exceptions++;
   else if(item.status==='analyzing')counts.processing++;
-  else if(['waiting','paused'].includes(item.status))counts.waiting++;
+  else if(['waiting','paused','legacy-active'].includes(item.status))counts.waiting++;
   else counts.pending++;
  }
  const status=jobOrder.find(status=>jobs.some(job=>job.status===status))??(counts.reviewable||counts.confirmed?'awaiting-review':counts.archived===counts.total&&counts.total?'archived':counts.failed?'failed':counts.exceptions?'exceptions':'idle');
